@@ -1,0 +1,533 @@
+/**
+ * PostgreSQL persistence layer for Zouk server.
+ *
+ * Required env var:
+ *   DATABASE_URL  - PostgreSQL connection string
+ *                   e.g. postgresql://user:pass@host:5432/dbname
+ *
+ * Falls back gracefully to in-memory-only mode when DATABASE_URL is absent.
+ */
+
+const { Pool } = require('pg');
+const fs = require('fs');
+const path = require('path');
+
+const DATABASE_URL = process.env.DATABASE_URL || '';
+const MESSAGE_BOOTSTRAP_LIMIT = parseInt(process.env.MESSAGE_BOOTSTRAP_LIMIT || '800', 10);
+
+const enabled = Boolean(DATABASE_URL);
+const pool = enabled
+  ? new Pool({
+      connectionString: DATABASE_URL,
+      ssl: process.env.DATABASE_SSL === 'false' ? false : { rejectUnauthorized: false },
+    })
+  : null;
+
+if (enabled) {
+  console.log('[db] PostgreSQL persistence enabled');
+} else {
+  console.warn('[db] DATABASE_URL not set — running in-memory only');
+}
+
+// ─── Schema migration ─────────────────────────────────────────────
+
+async function migrate() {
+  if (!pool) return;
+  const client = await pool.connect();
+  try {
+    const sqlPath = path.join(__dirname, '..', 'schema.sql');
+    const sql = fs.readFileSync(sqlPath, 'utf8');
+    // Run each statement individually — PgBouncer and some poolers reject
+    // multi-statement queries sent as a single string.
+    const statements = sql
+      .split(';')
+      .map(s => s.trim())
+      .filter(s => s.length > 0 && !s.startsWith('--'));
+    let errors = 0;
+    for (const stmt of statements) {
+      try {
+        await client.query(stmt);
+      } catch (e) {
+        console.error('[db] Migration statement error:', e.message, '\n  SQL:', stmt.slice(0, 120));
+        errors++;
+      }
+    }
+    if (errors === 0) {
+      console.log('[db] Auto-migration complete — all tables verified');
+    } else {
+      console.warn(`[db] Auto-migration completed with ${errors} error(s) — check logs above`);
+    }
+  } finally {
+    client.release();
+  }
+}
+
+// ─── Messages ─────────────────────────────────────────────────────
+
+async function saveMessage(msg) {
+  if (!pool) return;
+  try {
+    await pool.query(
+      `INSERT INTO messages (id, seq, channel_name, channel_type, thread_id, sender_name, sender_type, content, created_at, attachments, task_number, task_status, task_assignee_id, task_assignee_type)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+       ON CONFLICT (id) DO UPDATE SET
+         seq = EXCLUDED.seq,
+         channel_name = EXCLUDED.channel_name,
+         channel_type = EXCLUDED.channel_type,
+         thread_id = EXCLUDED.thread_id,
+         sender_name = EXCLUDED.sender_name,
+         sender_type = EXCLUDED.sender_type,
+         content = EXCLUDED.content,
+         created_at = EXCLUDED.created_at,
+         attachments = EXCLUDED.attachments,
+         task_number = EXCLUDED.task_number,
+         task_status = EXCLUDED.task_status,
+         task_assignee_id = EXCLUDED.task_assignee_id,
+         task_assignee_type = EXCLUDED.task_assignee_type`,
+      [
+        msg.id,
+        msg.seq,
+        msg.channelName,
+        msg.channelType,
+        msg.threadId || null,
+        msg.senderName,
+        msg.senderType,
+        msg.content,
+        msg.createdAt,
+        JSON.stringify(msg.attachments || []),
+        msg.taskNumber || null,
+        msg.taskStatus || null,
+        msg.taskAssigneeId || null,
+        msg.taskAssigneeType || null,
+      ]
+    );
+  } catch (e) {
+    console.error('[db] saveMessage error:', e.message);
+  }
+}
+
+async function loadMessages(limit = MESSAGE_BOOTSTRAP_LIMIT) {
+  if (!pool) return [];
+  try {
+    const { rows } = await pool.query(
+      `SELECT * FROM (SELECT * FROM messages ORDER BY seq DESC LIMIT $1) sub ORDER BY seq ASC`,
+      [limit]
+    );
+    return rows.map(rowToMessage);
+  } catch (e) {
+    console.error('[db] loadMessages error:', e.message);
+    return [];
+  }
+}
+
+function rowToMessage(row) {
+  return {
+    id: row.id,
+    seq: row.seq,
+    channelId: `ch-${row.channel_name}`,
+    channelName: row.channel_name,
+    channelType: row.channel_type,
+    threadId: row.thread_id || null,
+    senderName: row.sender_name,
+    senderType: row.sender_type,
+    content: row.content,
+    createdAt: row.created_at,
+    attachments: row.attachments || [],
+    taskNumber: row.task_number || null,
+    taskStatus: row.task_status || null,
+    taskAssigneeId: row.task_assignee_id || null,
+    taskAssigneeType: row.task_assignee_type || null,
+  };
+}
+
+// ─── Channels ────────────────────────────────────────────────────
+
+async function saveChannel(ch) {
+  if (!pool) return;
+  try {
+    await pool.query(
+      `INSERT INTO channels (id, name, description, type)
+       VALUES ($1,$2,$3,$4)
+       ON CONFLICT (id) DO UPDATE SET
+         name = EXCLUDED.name,
+         description = EXCLUDED.description,
+         type = EXCLUDED.type`,
+      [ch.id, ch.name, ch.description || '', ch.type || 'channel']
+    );
+  } catch (e) {
+    console.error('[db] saveChannel error:', e.message);
+  }
+}
+
+async function deleteChannel(id) {
+  if (!pool) return;
+  try {
+    await pool.query('DELETE FROM channels WHERE id = $1', [id]);
+  } catch (e) {
+    console.error('[db] deleteChannel error:', e.message);
+  }
+}
+
+async function loadChannels() {
+  if (!pool) return [];
+  try {
+    const { rows } = await pool.query('SELECT * FROM channels ORDER BY name ASC');
+    return rows.map(row => ({
+      id: row.id,
+      name: row.name,
+      description: row.description || '',
+      type: row.type || 'channel',
+      members: [],
+    }));
+  } catch (e) {
+    console.error('[db] loadChannels error:', e.message);
+    return [];
+  }
+}
+
+// ─── Tasks ───────────────────────────────────────────────────────
+
+async function saveTask(task) {
+  if (!pool) return;
+  try {
+    await pool.query(
+      `INSERT INTO tasks (task_number, channel_id, channel_name, title, status, message_id, claimed_by_name, claimed_by_type, created_by_name)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+       ON CONFLICT (task_number) DO UPDATE SET
+         channel_id = EXCLUDED.channel_id,
+         channel_name = EXCLUDED.channel_name,
+         title = EXCLUDED.title,
+         status = EXCLUDED.status,
+         message_id = EXCLUDED.message_id,
+         claimed_by_name = EXCLUDED.claimed_by_name,
+         claimed_by_type = EXCLUDED.claimed_by_type,
+         created_by_name = EXCLUDED.created_by_name`,
+      [
+        task.taskNumber,
+        task.channelId || null,
+        task.channelName || null,
+        task.title,
+        task.status || 'todo',
+        task.messageId || null,
+        task.claimedByName || null,
+        task.claimedByType || null,
+        task.createdByName || null,
+      ]
+    );
+  } catch (e) {
+    console.error('[db] saveTask error:', e.message);
+  }
+}
+
+async function loadTasks() {
+  if (!pool) return [];
+  try {
+    const { rows } = await pool.query('SELECT * FROM tasks ORDER BY task_number ASC');
+    return rows.map(row => ({
+      taskNumber: row.task_number,
+      channelId: row.channel_id,
+      channelName: row.channel_name,
+      title: row.title,
+      status: row.status,
+      messageId: row.message_id,
+      claimedByName: row.claimed_by_name,
+      claimedByType: row.claimed_by_type,
+      createdByName: row.created_by_name,
+    }));
+  } catch (e) {
+    console.error('[db] loadTasks error:', e.message);
+    return [];
+  }
+}
+
+// ─── Sequence ────────────────────────────────────────────────────
+
+async function loadMaxSeq() {
+  if (!pool) return 0;
+  try {
+    const { rows } = await pool.query('SELECT seq FROM messages ORDER BY seq DESC LIMIT 1');
+    return rows[0]?.seq || 0;
+  } catch (e) {
+    console.error('[db] loadMaxSeq error:', e.message);
+    return 0;
+  }
+}
+
+async function loadMaxTaskNum() {
+  if (!pool) return 0;
+  try {
+    const { rows } = await pool.query('SELECT task_number FROM tasks ORDER BY task_number DESC LIMIT 1');
+    return rows[0]?.task_number || 0;
+  } catch (e) {
+    console.error('[db] loadMaxTaskNum error:', e.message);
+    return 0;
+  }
+}
+
+// ─── Agent configs ────────────────────────────────────────────────
+
+async function saveAgentConfig(config) {
+  if (!pool) return;
+  try {
+    await pool.query(
+      `INSERT INTO agent_configs (id, name, display_name, runtime, model, system_prompt, skills, work_dir, description, auto_start, picture, config_json)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+       ON CONFLICT (id) DO UPDATE SET
+         name = EXCLUDED.name,
+         display_name = EXCLUDED.display_name,
+         runtime = EXCLUDED.runtime,
+         model = EXCLUDED.model,
+         system_prompt = EXCLUDED.system_prompt,
+         skills = EXCLUDED.skills,
+         work_dir = EXCLUDED.work_dir,
+         description = EXCLUDED.description,
+         auto_start = EXCLUDED.auto_start,
+         picture = EXCLUDED.picture,
+         config_json = EXCLUDED.config_json`,
+      [
+        config.id,
+        config.name,
+        config.displayName || config.name,
+        config.runtime || 'claude',
+        config.model || null,
+        config.systemPrompt || config.description || null,
+        JSON.stringify(config.skills || []),
+        config.workDir || null,
+        config.description || null,
+        config.autoStart || false,
+        config.picture || null,
+        JSON.stringify(config),
+      ]
+    );
+  } catch (e) {
+    console.error('[db] saveAgentConfig error:', e.message);
+  }
+}
+
+async function deleteAgentConfig(id) {
+  if (!pool) return;
+  try {
+    await pool.query('DELETE FROM agent_configs WHERE id = $1', [id]);
+  } catch (e) {
+    console.error('[db] deleteAgentConfig error:', e.message);
+  }
+}
+
+async function loadAgentConfigs() {
+  if (!pool) return null;
+  try {
+    const { rows } = await pool.query('SELECT config_json FROM agent_configs ORDER BY name ASC');
+    return rows.map(row => row.config_json);
+  } catch (e) {
+    console.error('[db] loadAgentConfigs error:', e.message);
+    return null;
+  }
+}
+
+// ─── Machine keys ─────────────────────────────────────────────────
+
+async function saveMachineKey(key) {
+  if (!pool) return;
+  try {
+    await pool.query(
+      `INSERT INTO machine_keys (id, name, raw_key, created_at, last_used_at, revoked_at, bound_fingerprint)
+       VALUES ($1,$2,$3,$4,$5,$6,$7)
+       ON CONFLICT (id) DO UPDATE SET
+         name = EXCLUDED.name,
+         raw_key = EXCLUDED.raw_key,
+         created_at = EXCLUDED.created_at,
+         last_used_at = EXCLUDED.last_used_at,
+         revoked_at = EXCLUDED.revoked_at,
+         bound_fingerprint = EXCLUDED.bound_fingerprint`,
+      [
+        key.id,
+        key.name,
+        key.rawKey,
+        key.createdAt,
+        key.lastUsedAt || null,
+        key.revokedAt || null,
+        key.boundFingerprint || null,
+      ]
+    );
+  } catch (e) {
+    console.error('[db] saveMachineKey error:', e.message);
+  }
+}
+
+async function loadMachineKeys() {
+  if (!pool) return null;
+  try {
+    const { rows } = await pool.query('SELECT * FROM machine_keys ORDER BY created_at ASC');
+    return rows.map(row => ({
+      id: row.id,
+      name: row.name,
+      rawKey: row.raw_key,
+      createdAt: row.created_at,
+      lastUsedAt: row.last_used_at || null,
+      revokedAt: row.revoked_at || null,
+      boundFingerprint: row.bound_fingerprint || null,
+    }));
+  } catch (e) {
+    console.error('[db] loadMachineKeys error:', e.message);
+    return null;
+  }
+}
+
+// ─── Agent profile presets ───────────────────────────────────────
+
+async function saveProfilePreset(preset) {
+  if (!pool) return;
+  try {
+    await pool.query(
+      `INSERT INTO agent_profile_presets (id, image, created_at)
+       VALUES ($1,$2,$3)
+       ON CONFLICT (id) DO UPDATE SET
+         image = EXCLUDED.image,
+         created_at = EXCLUDED.created_at`,
+      [preset.id, preset.image, preset.createdAt]
+    );
+  } catch (e) {
+    console.error('[db] saveProfilePreset error:', e.message);
+  }
+}
+
+async function deleteProfilePreset(id) {
+  if (!pool) return;
+  try {
+    await pool.query('DELETE FROM agent_profile_presets WHERE id = $1', [id]);
+  } catch (e) {
+    console.error('[db] deleteProfilePreset error:', e.message);
+  }
+}
+
+async function loadProfilePresets() {
+  if (!pool) return null;
+  try {
+    const { rows } = await pool.query('SELECT * FROM agent_profile_presets ORDER BY created_at ASC');
+    return rows.map(row => ({
+      id: row.id,
+      image: row.image,
+      createdAt: row.created_at,
+    }));
+  } catch (e) {
+    console.error('[db] loadProfilePresets error:', e.message);
+    return null;
+  }
+}
+
+// ─── Email allowlist ─────────────────────────────────────────────
+
+async function loadEmailAllowlist() {
+  if (!pool) return null;
+  try {
+    const { rows } = await pool.query('SELECT email, added_at, added_by FROM email_allowlist');
+    return rows.map(row => ({
+      email: row.email,
+      addedAt: row.added_at,
+      addedBy: row.added_by || null,
+    }));
+  } catch (e) {
+    console.error('[db] loadEmailAllowlist error:', e.message);
+    return null;
+  }
+}
+
+async function addEmailAllowlist(email, addedBy) {
+  if (!pool) return { dbError: 'Database pool not initialised' };
+  try {
+    const { rows } = await pool.query(
+      `INSERT INTO email_allowlist (email, added_by)
+       VALUES ($1,$2)
+       ON CONFLICT (email) DO UPDATE SET added_by = EXCLUDED.added_by
+       RETURNING email, added_at, added_by`,
+      [email, addedBy || null]
+    );
+    const row = rows[0];
+    if (!row) return { dbError: 'INSERT returned no rows' };
+    return { email: row.email, addedAt: row.added_at, addedBy: row.added_by || null };
+  } catch (e) {
+    console.error('[db] addEmailAllowlist error:', e.message);
+    return { dbError: e.message };
+  }
+}
+
+async function removeEmailAllowlist(email) {
+  if (!pool) return false;
+  try {
+    const { rowCount } = await pool.query('DELETE FROM email_allowlist WHERE email = $1', [email]);
+    return rowCount > 0;
+  } catch (e) {
+    console.error('[db] removeEmailAllowlist error:', e.message);
+    return false;
+  }
+}
+
+// ─── Auth sessions ────────────────────────────────────────────────
+
+async function saveSession(token, user) {
+  if (!pool) return;
+  try {
+    await pool.query(
+      `INSERT INTO sessions (token, name, email, picture)
+       VALUES ($1,$2,$3,$4)
+       ON CONFLICT (token) DO UPDATE SET
+         name = EXCLUDED.name,
+         email = EXCLUDED.email,
+         picture = EXCLUDED.picture`,
+      [token, user.name, user.email, user.picture || null]
+    );
+  } catch (e) {
+    console.error('[db] saveSession error:', e.message);
+  }
+}
+
+async function deleteSession(token) {
+  if (!pool) return;
+  try {
+    await pool.query('DELETE FROM sessions WHERE token = $1', [token]);
+  } catch (e) {
+    console.error('[db] deleteSession error:', e.message);
+  }
+}
+
+async function loadSessions() {
+  if (!pool) return null;
+  try {
+    const { rows } = await pool.query('SELECT token, name, email, picture FROM sessions');
+    return rows.map(row => ({
+      token: row.token,
+      user: { name: row.name, email: row.email, picture: row.picture || null },
+    }));
+  } catch (e) {
+    console.error('[db] loadSessions error:', e.message);
+    return null;
+  }
+}
+
+module.exports = {
+  enabled,
+  migrate,
+  saveMessage,
+  loadMessages,
+  saveChannel,
+  deleteChannel,
+  loadChannels,
+  saveTask,
+  loadTasks,
+  loadMaxSeq,
+  loadMaxTaskNum,
+  saveAgentConfig,
+  deleteAgentConfig,
+  loadAgentConfigs,
+  saveMachineKey,
+  loadMachineKeys,
+  saveProfilePreset,
+  deleteProfilePreset,
+  loadProfilePresets,
+  saveSession,
+  deleteSession,
+  loadSessions,
+  loadEmailAllowlist,
+  addEmailAllowlist,
+  removeEmailAllowlist,
+};
